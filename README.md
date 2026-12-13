@@ -1,13 +1,17 @@
 # Vita Speed Test
 
-**Version 0.0.1 alpha**
-
 A Wi-Fi speed test for the PS Vita (HENkaku / Ensō homebrew). It measures latency,
 download and upload against Cloudflare's speed test servers (speed.cloudflare.com).
 
+![Test result with summary](docs/screenshots/test-summary.png)
+
+| Monitor | History | Share by QR code |
+|---|---|---|
+| ![Monitor](docs/screenshots/monitor.png) | ![History](docs/screenshots/history.png) | ![QR share](docs/screenshots/qr-share.png) |
+
 ## Install
-1. Download `Vita_Speed_Test_v0.0.1-alpha.vpk` from
-   [Releases](https://github.com/ScoobyDouche/vita-speedtest/releases).
+1. Download the `.vpk` from the
+   [latest release](https://github.com/ScoobyDouche/vita-speedtest/releases/latest).
 2. Copy it to your Vita, for example over VitaShell's FTP or USB.
 3. Install it with VitaShell, then launch **Vita Speed Test** from the home screen.
 
