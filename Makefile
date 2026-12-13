@@ -2,8 +2,8 @@ VITASDK ?= $(HOME)/vitasdk
 PREFIX   = $(VITASDK)/bin/arm-vita-eabi
 TITLE    = Vita Speed Test
 TITLE_ID = VSTEST001
-APP_VER  = 00.01
-VERSION  = 0.0.1 alpha
+APP_VER  = 00.02
+VERSION  = 0.0.2 alpha
 TARGET   = vita-speedtest
 
 CFLAGS = -DAPP_VERSION='"$(VERSION)"' $(EXTRA) -Wall -Wextra -Wno-type-limits -O2 -I$(VITASDK)/arm-vita-eabi/include -I$(VITASDK)/arm-vita-eabi/include/freetype2

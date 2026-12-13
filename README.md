@@ -16,7 +16,7 @@ download and upload against Cloudflare's speed test servers (speed.cloudflare.co
 3. Install it with VitaShell, then launch **Vita Speed Test** from the home screen.
 
 ## Features
-- **Test**: latency (best of 5, with jitter and lost pings), download and upload, with a
+- **Test**: latency (best of 10, with jitter and lost pings), download and upload, with a
   live gauge and speed graphs. Choose 1 or 4 parallel connections.
 - **Summary** after each test:
   - verdicts for web/YouTube, game downloads, Remote Play/streaming, online games and uploads

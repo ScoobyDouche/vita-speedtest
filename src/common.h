@@ -13,7 +13,7 @@
 #define DATA_DIR "ux0:data/VitaSpeedTest"
 
 #define MAX_STREAMS 4
-#define LAT_ROUNDS 5
+#define LAT_ROUNDS 10
 #define SERIES_MAX 128          // live speed samples per phase (250 ms each)
 #define SERIES_STEP_US 250000
 #define MON_N 120               // monitor history (one sample per second)

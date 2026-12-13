@@ -11,7 +11,7 @@
 #define SOCK_TIMEOUT_US (8 * 1000000)
 #define DL_TIME_CAP_US (12 * 1000000ULL)
 #define UL_TIME_CAP_US (15 * 1000000ULL)
-#define CF_DL_BYTES (25 * 1000 * 1000)     // per stream
+#define CF_DL_BYTES (5 * 1000 * 1000)      // per request (repeated until the time cap)
 #define UL_MIN_BYTES (1000 * 1000)
 #define CF_UL_MAX (10 * 1000 * 1000)       // total across streams
 #define IO_CHUNK (32 * 1024)
@@ -20,7 +20,8 @@ state_t g;
 hist_t hist_pending_rec;
 volatile int hist_pending;
 
-static char net_mem[1024 * 1024] __attribute__((aligned(64)));
+// 1 MB ran out with 4 parallel downloads (connections dropped mid-test), so give sceNet room
+static char net_mem[4 * 1024 * 1024] __attribute__((aligned(64)));
 static char io_bufs[MAX_STREAMS][IO_CHUNK] __attribute__((aligned(64)));
 static int net_ready;
 
@@ -93,7 +94,7 @@ static void sock_close(int slot, int s) {
 static int tcp_open(int slot, int timeout_us) {
     int s = sceNetSocket("vst", SCE_NET_AF_INET, SCE_NET_SOCK_STREAM, 0);
     if (s < 0) return s;
-    int one = 1, rb = 128 * 1024;
+    int one = 1, rb = g.streams > 1 ? 64 * 1024 : 128 * 1024;
     sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVTIMEO, &timeout_us, sizeof(timeout_us));
     sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_SNDTIMEO, &timeout_us, sizeof(timeout_us));
     sceNetSetsockopt(s, SCE_NET_SOL_SOCKET, SCE_NET_SO_RCVBUF, &rb, sizeof(rb));
@@ -182,13 +183,19 @@ static float probe_ms(int slot, int timeout_us, int want_meta) {
 
 // Pings in parallel with the download ("latency under load" / bufferbloat).
 #define LOADED_MAX 64
+#define LOADED_TIMEOUT_US 3000000
+#define LOADED_TIMEOUT_MS 3000.0f
 static float loaded_samples[LOADED_MAX];
 static volatile int loaded_n, loaded_stop, loaded_running;
 
 static int loaded_thread(SceSize args, void *argp) {
     (void)args; (void)argp;
     while (!loaded_stop && !g.cancel && loaded_n < LOADED_MAX) {
-        float ms = probe_ms(MAX_STREAMS, 3000000, 0);
+        SceUInt64 t = now_us();
+        float ms = probe_ms(MAX_STREAMS, LOADED_TIMEOUT_US, 0);
+        // a ping that times out under load counts as LOADED_TIMEOUT_MS (shown as "3000+");
+        // one cut short because the download ended is dropped
+        if (ms < 0 && !loaded_stop && now_us() - t >= LOADED_TIMEOUT_US - 200000) ms = LOADED_TIMEOUT_MS;
         if (ms >= 0) loaded_samples[loaded_n++] = ms;
         for (int i = 0; i < 6 && !loaded_stop; i++) sceKernelDelayThread(50000);
     }
@@ -219,39 +226,84 @@ typedef struct {
     int idx, up, size;
     volatile int bytes;            // body bytes received / sent
     volatile int state;            // 0 running, 1 ok, -1 failed, -2 HTTP error
+    volatile int rate_limited;     // got HTTP 429 at least once
     volatile SceUInt64 t_start, t_end;
 } stream_t;
 
 static stream_t streams[MAX_STREAMS];
 static volatile int stop_streams;
 
+// case-insensitive search in a header block
+static int header_has(const char *hb, const char *needle) {
+    size_t n = strlen(needle);
+    for (const char *p = hb; *p; p++)
+        if (!strncasecmp(p, needle, n)) return 1;
+    return 0;
+}
+
 static int stream_thread(SceSize args, void *argp) {
     (void)args;
     stream_t *s = *(stream_t **)argp;
     char req[256], hb[8192];
-    int len = s->up
-        ? snprintf(req, sizeof(req), "POST /__up HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\n"
-                   "Content-Length: %d\r\nConnection: close\r\n\r\n", tgt.host, s->size)
-        : snprintf(req, sizeof(req), "GET /__down?bytes=%d HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                   s->size, tgt.host);
+    int len = 0, sk = -1, st = -1;
     char *buf = io_bufs[s->idx];
-    int sk = tcp_open(s->idx, SOCK_TIMEOUT_US);
-    int st = -1;
-    if (sk < 0 || send_all(sk, req, len) < 0) goto out;
+    if (s->up) {   // downloads open their own connections in the loop below
+        len = snprintf(req, sizeof(req), "POST /__up HTTP/1.1\r\nHost: %s\r\nContent-Type: application/octet-stream\r\n"
+                       "Content-Length: %d\r\nConnection: close\r\n\r\n", tgt.host, s->size);
+        sk = tcp_open(s->idx, SOCK_TIMEOUT_US);
+        if (sk < 0 || send_all(sk, req, len) < 0) goto out;
+    }
 
     if (!s->up) {
-        int extra, code = read_headers(sk, &extra, hb, sizeof(hb));
-        if (code != 200) { st = code > 0 ? -2 : -1; goto out; }
-        s->t_start = now_us();          // time body bytes after the headers only
-        int body = extra;
-        while (body < s->size && !stop_streams && !g.cancel) {
-            int n = sceNetRecv(sk, buf, IO_CHUNK, 0);
-            if (n <= 0) break;
-            body += n;
-            s->bytes += n;
-            s->t_end = now_us();
+        // Download until the coordinator's time cap, as a series of CHUNK-sized requests on a
+        // kept-alive connection (like Cloudflare's browser test). A dropped connection is
+        // reopened; HTTP 429 (rate limited) halves the chunk size down to 1 MB. So the link
+        // stays loaded for the whole test and the latency-under-load pings see a busy link.
+        int errors = 0, http_err = 0, size = s->size, served = 0;
+        while (!stop_streams && !g.cancel && errors < 4) {
+            if (sk < 0) {
+                sk = tcp_open(s->idx, SOCK_TIMEOUT_US);
+                served = 0;
+                if (sk < 0) { errors++; sceKernelDelayThread(200000); continue; }
+            }
+            len = snprintf(req, sizeof(req), "GET /__down?bytes=%d HTTP/1.1\r\nHost: %s\r\nConnection: keep-alive\r\n\r\n",
+                           size, tgt.host);
+            int extra, code = send_all(sk, req, len) == 0 ? read_headers(sk, &extra, hb, sizeof(hb)) : -1;
+            if (code < 0) {                 // a kept-alive socket the server already closed is not an error
+                sock_close(s->idx, sk); sk = -1;
+                if (!served) errors++;
+                continue;
+            }
+            if (code != 200) {
+                sock_close(s->idx, sk); sk = -1;
+                errors++;
+                http_err = code;
+                if (code == 429) {
+                    s->rate_limited = 1;
+                    if (size > 1000000) size /= 2;
+                    sceKernelDelayThread(300000);
+                }
+                continue;
+            }
+            if (!s->t_start) s->t_start = now_us();   // time body bytes after the first headers
+            else s->bytes += extra;                     // later requests: timing already running
+            int body = extra;
+            while (body < size && !stop_streams && !g.cancel) {
+                int n = sceNetRecv(sk, buf, IO_CHUNK, 0);
+                if (n <= 0) break;
+                body += n;
+                s->bytes += n;
+                s->t_end = now_us();
+            }
+            if (body >= size) {
+                served++;
+                if (header_has(hb, "connection: close")) { sock_close(s->idx, sk); sk = -1; }
+            } else if (!stop_streams && !g.cancel) {
+                sock_close(s->idx, sk); sk = -1;
+                errors++;
+            }
         }
-        st = s->bytes > 0 ? 1 : -1;     // a drop mid-way still counts what arrived
+        st = s->bytes > 0 ? 1 : http_err ? -2 : -1;   // a drop mid-way still counts what arrived
     } else {
         s->t_start = now_us();
         int sent = 0;
@@ -335,15 +387,17 @@ static int run_streams(int up, int per_size, SceUInt64 cap, float *series, volat
 
     long long total = 0;
     SceUInt64 t_end = 0;
-    int ok = 0, http_err = 0;
+    int ok = 0, http_err = 0, limited = 0;
     for (int i = 0; i < n; i++) {
         total += streams[i].bytes;
+        if (streams[i].rate_limited) limited = 1;
         if (streams[i].t_end > t_end) t_end = streams[i].t_end;
         if (streams[i].state == 1) ok++;
         if (streams[i].state == -2) http_err = 1;
     }
     if (!ok || total < 128 * 1024 || !t0 || t_end <= t0) {
-        g.detail = http_err ? "The server returned an HTTP error."
+        g.detail = limited ? "Cloudflare is rate-limiting this connection. Wait a few minutes."
+                 : http_err ? "The server returned an HTTP error."
                  : up ? "Upload connection dropped." : "No data from server (download stalled).";
         return -1;
     }
@@ -361,8 +415,8 @@ static int run_streams(int up, int per_size, SceUInt64 cap, float *series, volat
 // ---------------------------------------------------------------- workers
 
 static int test_latency(void) {
-    float best = 1e9f, prev = -1, jit = 0;
-    int ok = 0;
+    float best = 1e9f, prev = -1, diffs[LAT_ROUNDS];
+    int ok = 0, nd = 0;
     g.n_lat = 0;
     probe_ms(0, SOCK_TIMEOUT_US, 1);   // warm-up (wakes the Wi-Fi radio) + server location
     for (int i = 0; i < LAT_ROUNDS && !g.cancel; i++) {
@@ -376,13 +430,19 @@ static int test_latency(void) {
         g.n_lat = i + 1;
         if (ms < 0) { g.lat_lost++; continue; }
         if (ms < best) best = ms;
-        if (prev >= 0) jit += fabsf(ms - prev);
+        if (prev >= 0) diffs[nd++] = fabsf(ms - prev);
         prev = ms; ok++;
     }
     g.progress = 1;
     if (!ok) return -1;
     g.lat_ms = best;
-    g.jit_ms = ok > 1 ? jit / (ok - 1) : 0;
+    // jitter = mean change between consecutive pings, ignoring the two largest changes so a
+    // single slow ping (which causes two big changes) does not dominate
+    qsort(diffs, nd, sizeof(float), cmp_float);
+    int keep = nd >= 5 ? nd - 2 : nd;
+    float jit = 0;
+    for (int i = 0; i < keep; i++) jit += diffs[i];
+    g.jit_ms = keep ? jit / keep : 0;
     return 0;
 }
 

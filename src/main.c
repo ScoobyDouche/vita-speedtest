@@ -216,7 +216,8 @@ static void draw_summary(int x0, int y0) {
     if (g.loaded_ms >= 0) {
         unsigned c;
         char gr = bloat_grade(g.lat_ms, g.loaded_ms, &c);
-        snprintf(b, sizeof(b), "%.0f ms (+%.0f)", g.loaded_ms, fmaxf(0, g.loaded_ms - g.lat_ms));
+        if (g.loaded_ms >= 3000) snprintf(b, sizeof(b), "3000+ ms (timed out)");
+        else snprintf(b, sizeof(b), "%.0f ms (+%.0f)", g.loaded_ms, fmaxf(0, g.loaded_ms - g.lat_ms));
         int gw = text_width(16, "grade X");
         text_r(x0 + w - 16 - gw - 14, y0 + 254, C_WHITE, 16, b);
         snprintf(b, sizeof(b), "grade %c", gr);
@@ -336,7 +337,7 @@ static void draw_test_screen(void) {
     } else {
         msg = g.msg; det = g.detail;
         mc = ph == PH_FAIL ? C_RED : ph == PH_DONE ? C_OK : C_WHITE;
-        if (ph == PH_DONE && !det) det = "Latency is best of 5. Results are kept on HISTORY.";
+        if (ph == PH_DONE && !det) det = "Latency is best of 10. Results are kept on HISTORY.";
     }
     draw_status(msg, det, mc, g.running ? "CIRCLE cancel" : "CROSS run  SQUARE conn  SELECT units",
                 "LEFT/RIGHT repeat  DOWN privacy  TRIANGLE exit");
@@ -434,7 +435,8 @@ static void build_share_text(const hist_t *h) {
     char dl[16], ul[16], loaded[32] = "", dbm[16] = "", colo[24] = "";
     fmt_speed(dl, sizeof(dl), h->dl);
     fmt_speed(ul, sizeof(ul), h->ul);
-    if (h->loaded >= 0) snprintf(loaded, sizeof(loaded), "\nPing under load: %.0f ms", h->loaded);
+    if (h->loaded >= 3000) snprintf(loaded, sizeof(loaded), "\nPing under load: 3000+ ms");
+    else if (h->loaded >= 0) snprintf(loaded, sizeof(loaded), "\nPing under load: %.0f ms", h->loaded);
     if (h->dbm) snprintf(dbm, sizeof(dbm), ", %d dBm", h->dbm);
     if (h->colo[0]) snprintf(colo, sizeof(colo), " %s", h->colo);
     snprintf(qr_text, sizeof(qr_text),
@@ -547,7 +549,9 @@ static void draw_history_screen(void) {
         text(cx[3], y, C_WHITE, 16, b);
         snprintf(b, sizeof(b), "%.0f ms", h->lat);
         text(cx[4], y, C_WHITE, 16, b);
-        if (h->loaded >= 0) snprintf(b, sizeof(b), "%.0f ms", h->loaded); else snprintf(b, sizeof(b), "--");
+        if (h->loaded >= 3000) snprintf(b, sizeof(b), "3000+");
+        else if (h->loaded >= 0) snprintf(b, sizeof(b), "%.0f ms", h->loaded);
+        else snprintf(b, sizeof(b), "--");
         text(cx[5], y, C_WHITE, 16, b);
         fmt_speed(b, sizeof(b), h->dl);
         text(cx[6], y, C_WHITE, 16, b);
