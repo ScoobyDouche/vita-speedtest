@@ -1,0 +1,8 @@
+# build outputs
+*.elf
+*.velf
+eboot.bin
+param.sfo
+*.vpk
+# local notes
+HANDOFF.md
